@@ -1,0 +1,21 @@
+class_idx,name,support,accuracy
+2,clark nevus,156,0.0
+11,melanoma (less than 0.76 mm),40,0.0
+17,reed or spitz nevus,34,0.5882352941176471
+10,melanoma (in situ),26,0.0
+18,seborrheic keratosis,19,0.0
+9,melanoma (0.76 to 1.5 mm),18,0.0
+0,basal cell carcinoma,16,0.0625
+12,melanoma (more than 1.5 mm),15,0.4666666666666667
+19,vascular lesion,13,0.0
+7,lentigo,12,0.0
+1,blue nevus,11,0.0
+5,dermal nevus,8,0.0
+6,dermatofibroma,7,0.0
+14,melanosis,6,0.0
+3,combined nevus,5,0.0
+4,congenital nevus,4,0.0
+15,miscellaneous,2,0.0
+8,melanoma,1,0.0
+13,melanoma metastasis,1,0.0
+16,recurrent nevus,1,0.0

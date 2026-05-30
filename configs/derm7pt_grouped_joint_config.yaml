@@ -1,0 +1,51 @@
+# ==============================================================================
+# derm7pt CBM — 개선 설정: 5클래스 그룹핑 + joint(end-to-end) 학습
+#   - group_diagnosis: 20 fine diagnosis -> 5 임상그룹(NEV/MEL/BCC/MISC/SK)
+#   - training_mode: joint -> loss_t + lambda_c*loss_c 동시학습 (two-phase 과소적합 회피)
+# ==============================================================================
+
+backbone:
+  backbone_type: "timm"
+  backbone_name: "resnet50"
+  freeze_backbone: false
+  freeze_head: false
+
+dataset:
+  dataset: "derm7pt"
+  csv_path: "data/derm7pt/meta/meta.csv"
+  image_dir: "data/derm7pt/images"
+  concept_config_path: "data/derm7pt/concept_config.json"
+  group_diagnosis: true          # ← 5클래스 그룹핑
+  augment: true                  # ← train 데이터 증강 (과적합 완화)
+
+training:
+  training_mode: "joint"         # ← end-to-end 동시학습
+  epochs: 40
+  batch_size: 64
+  lambda_c: 0.1
+  latent_concepts: 5
+  num_classes: 5
+  save_dir: "checkpoints"
+  resume_checkpoint: null
+  use_wandb: false
+  num_workers: 8
+  pin_memory: true
+  cache_in_memory: true
+  max_cache_size_gb: 10.0
+
+optimizer:
+  type: "adamw"
+  backbone_lr: 0.00001
+  head_lr: 0.001
+  weight_decay: 0.0001
+
+scheduler:
+  type: "cosine"
+  T_max: 40
+  eta_min: 0.000001
+
+early_stopping:
+  enabled: true
+  monitor: "val_target_loss"
+  patience: 10
+  min_delta: 0.001

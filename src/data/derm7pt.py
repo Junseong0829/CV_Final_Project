@@ -7,6 +7,22 @@ from PIL import Image
 from src.data.base_dataset import BaseDataset
 
 class Derm7PtDataset(BaseDataset):
+    # Kawahara et al. 표준 진단 그룹핑: 20개 fine diagnosis -> 5개 임상 카테고리.
+    # config 에 "group_diagnosis": True 일 때만 적용 (기본 off -> 기존 20클래스 동작 유지).
+    DIAGNOSIS_GROUP_ORDER = ['NEV', 'MEL', 'BCC', 'MISC', 'SK']
+    DIAGNOSIS_GROUP_MAP = {
+        'clark nevus': 'NEV', 'reed or spitz nevus': 'NEV', 'dermal nevus': 'NEV',
+        'blue nevus': 'NEV', 'congenital nevus': 'NEV', 'combined nevus': 'NEV',
+        'recurrent nevus': 'NEV',
+        'melanoma (less than 0.76 mm)': 'MEL', 'melanoma (in situ)': 'MEL',
+        'melanoma (0.76 to 1.5 mm)': 'MEL', 'melanoma (more than 1.5 mm)': 'MEL',
+        'melanoma metastasis': 'MEL', 'melanoma': 'MEL',
+        'basal cell carcinoma': 'BCC',
+        'seborrheic keratosis': 'SK',
+        'vascular lesion': 'MISC', 'lentigo': 'MISC', 'dermatofibroma': 'MISC',
+        'melanosis': 'MISC', 'miscellaneous': 'MISC',
+    }
+
     @classmethod
     def get_default_config(cls) -> dict:
         return {
@@ -63,7 +79,15 @@ class Derm7PtDataset(BaseDataset):
             self.df = pd.DataFrame()
         else:
             full_df = pd.read_csv(resolved_csv)
-            
+
+            # 옵션: 20개 fine diagnosis -> 5개 임상 그룹 (NEV/MEL/BCC/MISC/SK)
+            if self.config.get("group_diagnosis", False):
+                src_col = self.config.get("diagnosis_source_col", "diagnosis")
+                full_df["diagnosis_group"] = (
+                    full_df[src_col].map(self.DIAGNOSIS_GROUP_MAP).fillna("MISC")
+                )
+                self.config["target_col"] = "diagnosis_group"
+
             # Load suggested indexes for the given split
             meta_dir = os.path.dirname(resolved_csv)
             if self.split == 'train':
@@ -156,14 +180,32 @@ class Derm7PtDataset(BaseDataset):
             self.target_to_idx = {}
             self.config["num_classes"] = self.config.get("num_classes", 1)
 
-        self.transform = transform or transforms.Compose([
-            transforms.Resize((224, 224)),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
-        ])
+        # train split + augment 옵션이면 데이터 증강 (소규모 데이터셋 과적합 완화).
+        # 피부경 이미지는 방향성이 없어 flip/rotation 이 라벨 보존적.
+        norm = transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+        use_aug = self.config.get("augment", False) and self.split == "train" and transform is None
+        if use_aug:
+            self.transform = transforms.Compose([
+                transforms.Resize((256, 256)),
+                transforms.RandomResizedCrop(224, scale=(0.7, 1.0)),
+                transforms.RandomHorizontalFlip(),
+                transforms.RandomVerticalFlip(),
+                transforms.RandomRotation(20),
+                transforms.ColorJitter(brightness=0.1, contrast=0.1, saturation=0.1),
+                transforms.ToTensor(),
+                norm,
+            ])
+        else:
+            self.transform = transform or transforms.Compose([
+                transforms.Resize((224, 224)),
+                transforms.ToTensor(),
+                norm,
+            ])
 
-        # In-memory caching
-        self.cache_in_memory = cache_in_memory
+        # In-memory caching — 증강 train 은 매 에폭 변형이 달라야 하므로 캐시 비활성(on-the-fly)
+        self.cache_in_memory = cache_in_memory and not use_aug
+        if use_aug and cache_in_memory:
+            print("  🔀 Augment 활성: train split 캐시 비활성화(매 에폭 새 증강).")
         self._cache = None
         self._cache_populated = False
         self._try_populate_cache(max_cache_size_gb=max_cache_size_gb)

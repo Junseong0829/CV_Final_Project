@@ -2,6 +2,7 @@ import argparse
 import os
 import datetime
 import copy
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -105,7 +106,9 @@ def parse_args():
     if "csv_path" in ds_cfg: flat_defaults["csv_path"] = ds_cfg["csv_path"]
     if "image_dir" in ds_cfg: flat_defaults["image_dir"] = ds_cfg["image_dir"]
     if "concept_config_path" in ds_cfg: flat_defaults["concept_config_path"] = ds_cfg["concept_config_path"]
-    
+    if "group_diagnosis" in ds_cfg: flat_defaults["group_diagnosis"] = ds_cfg["group_diagnosis"]
+    if "augment" in ds_cfg: flat_defaults["augment"] = ds_cfg["augment"]
+
     # training
     tr_cfg = config_data.get("training", {})
     if "epochs" in tr_cfg: flat_defaults["epochs"] = tr_cfg["epochs"]
@@ -123,6 +126,7 @@ def parse_args():
     if "latent_concepts" in tr_cfg: flat_defaults["latent_concepts"] = tr_cfg["latent_concepts"]
     if "phase1_epochs" in tr_cfg: flat_defaults["phase1_epochs"] = tr_cfg["phase1_epochs"]
     if "phase2_epochs" in tr_cfg: flat_defaults["phase2_epochs"] = tr_cfg["phase2_epochs"]
+    if "training_mode" in tr_cfg: flat_defaults["training_mode"] = tr_cfg["training_mode"]
     
     # optimizer basic parameter
     opt_cfg = config_data.get("optimizer", {})
@@ -141,6 +145,10 @@ def parse_args():
     parser.add_argument('--num_concepts', type=int, default=None)
     parser.add_argument('--concept_cols', type=str, default=None)
     parser.add_argument('--concept_config_path', type=str, default=flat_defaults.get('concept_config_path', None))
+    parser.add_argument('--group_diagnosis', type=str2bool, default=flat_defaults.get('group_diagnosis', False),
+                        help="derm7pt: 20개 fine diagnosis를 5개 임상그룹(NEV/MEL/BCC/MISC/SK)으로 묶기")
+    parser.add_argument('--augment', type=str2bool, default=flat_defaults.get('augment', False),
+                        help="train split 데이터 증강(flip/rotation/jitter) — 소규모 데이터 과적합 완화")
     parser.add_argument('--latent_concepts', '--latent-concepts', type=int, default=flat_defaults.get('latent_concepts', 0), help="Number of unsupervised latent concepts to append to the bottleneck")
     parser.add_argument('--num_classes', type=int, default=flat_defaults.get('num_classes', 1))
     parser.add_argument('--epochs', type=int, default=flat_defaults.get('epochs', 1))
@@ -160,7 +168,10 @@ def parse_args():
     parser.add_argument('--max_cache_size_gb', type=float, default=flat_defaults.get('max_cache_size_gb', 10.0))
     parser.add_argument('--resume_checkpoint', type=str, default=flat_defaults.get('resume_checkpoint', None), help="Path to checkpoint .pth to resume or fine-tune from")
     parser.add_argument('--save_filename', type=str, default=None, help="Custom filename to save the final weights")
-    
+    parser.add_argument('--training_mode', type=str, default=flat_defaults.get('training_mode', 'two_phase'),
+                        choices=['two_phase', 'joint'],
+                        help="'two_phase'=순차(개념→분류기 동결학습, 기본) | 'joint'=end-to-end 동시학습 (loss_t + lambda_c*loss_c)")
+
     args = parser.parse_args()
     return args, config_data
 
@@ -470,6 +481,113 @@ def train_phase2(model, train_loader, val_loader, target_criterion, device, args
             }
             wandb.log(log_dict)
 
+def train_joint(model, train_loader, val_loader, concept_criterion, target_criterion,
+                device, args, config_data, run_name, num_concepts_supervised, num_classes):
+    """End-to-end 동시 학습: loss = loss_t + lambda_c * loss_c.
+    backbone/concept/classifier 를 함께 학습해 분류기로부터의 gradient 가 feature 까지 흐른다.
+    (팀원의 two-phase 도입 이전 표준 CBM 방식 — Phase2 과소적합 문제를 구조적으로 회피)"""
+    tqdm.write(f"\n{'-'*60}")
+    tqdm.write("  🎬 Joint Training (Backbone + Concept + Classifier, end-to-end)")
+    tqdm.write(f"{'-'*60}")
+
+    for p in model.parameters():
+        p.requires_grad = True
+    if args.freeze_backbone:
+        model.freeze_backbone()
+
+    opt_cfg = config_data.get("optimizer", {})
+    opt_type = opt_cfg.get("type", "adamw").lower()
+    weight_decay = opt_cfg.get("weight_decay", 0.0)
+    backbone_lr = opt_cfg.get("backbone_lr", args.lr)
+    head_lr = opt_cfg.get("head_lr", args.lr)
+
+    head_params = list(model.concept_attention.parameters()) + list(model.classifier_head.parameters())
+    param_groups = [{"params": head_params, "lr": head_lr}]
+    if not args.freeze_backbone:
+        param_groups.append({"params": model.backbone.parameters(), "lr": backbone_lr})
+
+    if opt_type == "sgd":
+        optimizer = optim.SGD(param_groups, weight_decay=weight_decay, momentum=opt_cfg.get("momentum", 0.9))
+    elif opt_type == "adam":
+        optimizer = optim.Adam(param_groups, weight_decay=weight_decay)
+    else:
+        optimizer = optim.AdamW(param_groups, weight_decay=weight_decay)
+
+    epochs = args.epochs
+    sched_cfg = config_data.get("scheduler", {})
+    scheduler = None
+    if sched_cfg.get("type", "none").lower() == "cosine":
+        scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=sched_cfg.get("eta_min", 1e-6))
+
+    es_cfg = config_data.get("early_stopping", {})
+    es_handler = None
+    if es_cfg.get("enabled", False):
+        # monitor 이름에 'loss' 가 없으면 EarlyStopping 이 max 모드 -> balanced acc 최대 선택
+        es_handler = EarlyStopping(patience=es_cfg.get("patience", 7),
+                                   min_delta=es_cfg.get("min_delta", 0.0),
+                                   monitor="val_balanced_accuracy")
+
+    for epoch in range(epochs):
+        model.train()
+        tot_c = tot_t = tot_acc = 0.0
+        pbar = tqdm(train_loader, desc=f"  Joint Epoch {epoch+1}/{epochs}", bar_format="{l_bar}{bar:25}{r_bar}", leave=False)
+        for images, concepts, targets in pbar:
+            images, concepts, targets = images.to(device), concepts.to(device), targets.to(device)
+            optimizer.zero_grad()
+            class_logits, concept_logits, _ = model(images)
+            concept_probs = torch.sigmoid(concept_logits)
+            loss_c = concept_criterion(concept_probs[:, :num_concepts_supervised], concepts)
+            if num_classes == 1:
+                loss_t = target_criterion(class_logits, targets)
+            else:
+                loss_t = target_criterion(class_logits, targets.view(-1).long())
+            loss = loss_t + args.lambda_c * loss_c
+            loss.backward()
+            optimizer.step()
+            tot_c += loss_c.item(); tot_t += loss_t.item()
+            tot_acc += calculate_accuracy(class_logits.detach(), targets)
+            pbar.set_postfix(TL=f"{loss_t.item():.3f}", CL=f"{loss_c.item():.3f}")
+
+        n = len(train_loader)
+        model.eval()
+        v_t = 0.0
+        all_vp, all_vy = [], []
+        with torch.no_grad():
+            for vi, vc, vt in val_loader:
+                vi, vt = vi.to(device), vt.to(device)
+                vcl, _, _ = model(vi)
+                if num_classes == 1:
+                    v_t += target_criterion(vcl, vt).item()
+                    all_vp.append((torch.sigmoid(vcl) > 0.5).long().view(-1).cpu())
+                else:
+                    v_t += target_criterion(vcl, vt.view(-1).long()).item()
+                    all_vp.append(vcl.argmax(1).cpu())
+                all_vy.append(vt.view(-1).long().cpu())
+        nv = len(val_loader)
+        vp = torch.cat(all_vp).numpy(); vy = torch.cat(all_vy).numpy()
+        val_raw = float((vp == vy).mean())
+        # balanced = 클래스별 정확도 평균 (불균형 공정 지표, 소수클래스 무시 방지)
+        per_cls = [ (vp[vy == c] == c).mean() for c in np.unique(vy) ]
+        val_bal = float(np.mean(per_cls))
+        tqdm.write(f"[Joint] Epoch {epoch+1:02d}/{epochs:02d} | Train T-Loss: {tot_t/n:.4f} C-Loss: {tot_c/n:.4f} Acc: {tot_acc/n*100:.2f}% "
+                   f"| Val T-Loss: {v_t/nv:.4f} Val Acc: {val_raw*100:.2f}% Val Bal: {val_bal*100:.2f}%")
+
+        if scheduler is not None:
+            scheduler.step()
+        if es_handler is not None:
+            # balanced val accuracy 로 best 선택 (높을수록 좋음 -> EarlyStopping max 모드)
+            es_handler(val_bal, model)
+            if es_handler.early_stop:
+                tqdm.write(f"  🛑 Early stopping Joint at Epoch {epoch+1}. Restoring best (balanced-acc) weights.")
+                model.load_state_dict(es_handler.best_weights)
+                break
+        if args.use_wandb:
+            import wandb
+            wandb.log({"joint_epoch": epoch+1, "train/target_loss": tot_t/n,
+                       "train/concept_loss": tot_c/n, "val/target_loss": v_t/nv,
+                       "val/accuracy": val_raw, "val/balanced_accuracy": val_bal})
+
+
 def main():
     args, config_data = parse_args()
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -498,6 +616,12 @@ def main():
 
     if args.concept_config_path:
         dataset_config["concept_config_path"] = args.concept_config_path
+
+    if args.group_diagnosis:
+        dataset_config["group_diagnosis"] = True
+
+    if args.augment:
+        dataset_config["augment"] = True
 
     # Apply CLI overrides if present
     if args.concept_cols:
@@ -646,35 +770,49 @@ def main():
 
     tqdm.write(f"{'='*60}\n")
     
-    # 4. Sequential Training Phases
-    # Phase 1: Concept Learning
-    train_phase1(
-        model=model,
-        train_loader=train_loader,
-        val_loader=val_loader,
-        concept_criterion=concept_criterion,
-        device=device,
-        args=args,
-        config_data=config_data,
-        run_name=run_name,
-        num_concepts_supervised=num_concepts_supervised,
-        resolved_config=resolved_config
-    )
-    
-    # Phase 2: Target Learning
-    train_phase2(
-        model=model,
-        train_loader=train_loader,
-        val_loader=val_loader,
-        target_criterion=target_criterion,
-        device=device,
-        args=args,
-        config_data=config_data,
-        run_name=run_name,
-        num_concepts_supervised=num_concepts_supervised,
-        resolved_config=resolved_config,
-        num_classes=num_classes
-    )
+    # 4. Training
+    if args.training_mode == 'joint':
+        train_joint(
+            model=model,
+            train_loader=train_loader,
+            val_loader=val_loader,
+            concept_criterion=concept_criterion,
+            target_criterion=target_criterion,
+            device=device,
+            args=args,
+            config_data=config_data,
+            run_name=run_name,
+            num_concepts_supervised=num_concepts_supervised,
+            num_classes=num_classes
+        )
+    else:
+        # Sequential two-phase: Phase 1 Concept Learning -> Phase 2 Target Learning
+        train_phase1(
+            model=model,
+            train_loader=train_loader,
+            val_loader=val_loader,
+            concept_criterion=concept_criterion,
+            device=device,
+            args=args,
+            config_data=config_data,
+            run_name=run_name,
+            num_concepts_supervised=num_concepts_supervised,
+            resolved_config=resolved_config
+        )
+
+        train_phase2(
+            model=model,
+            train_loader=train_loader,
+            val_loader=val_loader,
+            target_criterion=target_criterion,
+            device=device,
+            args=args,
+            config_data=config_data,
+            run_name=run_name,
+            num_concepts_supervised=num_concepts_supervised,
+            resolved_config=resolved_config,
+            num_classes=num_classes
+        )
 
     # Save Model Weights
     mode = "frozen_backbone" if args.freeze_backbone else "full"
