@@ -1,0 +1,89 @@
+project:
+  name: interpretable-image-classification
+  task: cub_patch_level_cbm
+  seed: 42
+
+paths:
+  data_root: "C:/Users/USER/Desktop/DATA/CUB_200_2011"
+  archive_path: "C:/Users/USER/Desktop/CUB_200_2011.tgz"
+  output_root: "outputs"
+  feature_root: "outputs/features"
+  checkpoint_root: "outputs/checkpoints"
+  figure_root: "outputs/figures"
+
+runtime:
+  device: auto
+  num_workers: 0
+  pin_memory: true
+
+data:
+  dataset: CUB_200_2011
+  image_size: 224
+  patch_size: 16
+  patch_grid: 14
+  num_classes: 200
+  num_concepts: 112
+  concept_protocol: class_majority_attribute_filter
+
+backbones:
+  supervised:
+    display_name: supervised_vit_b16
+    required_architecture: ViT-B/16
+    required_patch_size: 16
+    required_input_size: 224
+    required_pretraining_data: ImageNet-1k
+    timm_search_patterns:
+      - "deit_base_patch16_224*"
+      - "vit_base_patch16_224*in1k*"
+    selected_timm_tag: null
+    frozen: true
+  dino:
+    display_name: dino_vit_b16
+    required_architecture: ViT-B/16
+    required_patch_size: 16
+    required_input_size: 224
+    required_pretraining_data: ImageNet-1k
+    timm_search_patterns:
+      - "vit_base_patch16_224*dino*"
+    selected_timm_tag: null
+    frozen: true
+
+features:
+  batch_size: 32
+  dtype: float32
+  save_patch_tokens: true
+  expected_num_patches: 196
+  expected_feature_layout: "batch,patch,channel"
+
+model:
+  concept_count: 112
+  class_count: 200
+  pooling: attention
+  concept_activation: sigmoid
+  classifier: linear
+  classifier_l1_weight: 0.0001
+
+training:
+  sequential:
+    concept_epochs: 20
+    classifier_epochs: 20
+    concept_lr: 0.0003
+    classifier_lr: 0.001
+    batch_size: 128
+  joint:
+    epochs: 20
+    lr: 0.0001
+    concept_loss_weight: 1.0
+    class_loss_weight: 1.0
+    batch_size: 128
+
+evaluation:
+  metrics:
+    - top1_accuracy
+    - concept_macro_f1
+    - test_time_intervention
+    - bbox_foreground_accuracy
+    - part_pointing_game_accuracy
+  localization:
+    heatmap_grid: 14
+    part_hit_radius_fraction_of_diagonal: 0.08

@@ -1,0 +1,12 @@
+# Install torch and torchvision separately from the official PyTorch selector:
+# https://pytorch.org/get-started/locally/
+#
+# Example package set after PyTorch is installed:
+timm
+numpy
+pandas
+scikit-learn
+matplotlib
+tqdm
+pyyaml
+Pillow
